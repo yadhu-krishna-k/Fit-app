@@ -1,0 +1,182 @@
+name: Android CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v1.0.0) to publish a GitHub Release with the APK'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Test CampusFit APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android project root
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            PROJECT_ROOT="."
+          else
+            FOUND="$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "*/.*" | head -n 1 || true)"
+            if [ -z "${FOUND}" ]; then
+              echo "::error::Could not locate settings.gradle.kts or settings.gradle in repository."
+              exit 1
+            fi
+            PROJECT_ROOT="$(dirname "${FOUND}")"
+          fi
+          echo "project_root=${PROJECT_ROOT}" >> "${GITHUB_OUTPUT}"
+          echo "Detected Android project root: ${PROJECT_ROOT}"
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Android SDK download cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/cache
+          key: ${{ runner.os }}-android-sdk-cache-${{ hashFiles('**/build.gradle.kts', '**/build.gradle', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-android-sdk-cache-
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")"
+          if [ ! -x "${SDKMANAGER}" ]; then
+            echo "::error::sdkmanager not found at ${SDKMANAGER}"
+            exit 1
+          fi
+          set +o pipefail
+          yes | "${SDKMANAGER}" --licenses >/dev/null
+          set -o pipefail
+          "${SDKMANAGER}" --install "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Ensure debug keystore exists for debug signingConfig
+        working-directory: ${{ steps.detect.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "debug.keystore" ]; then
+            echo "Using existing debug.keystore."
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64."
+            base64 --decode debug.keystore.base64 > debug.keystore
+          else
+            echo "Generating standard Android debug keystore for CI build."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Verify Gradle wrapper and version
+        working-directory: ${{ steps.detect.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Run unit tests
+        working-directory: ${{ steps.detect.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        working-directory: ${{ steps.detect.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Locate generated debug APK
+        id: apk
+        working-directory: ${{ steps.detect.outputs.project_root }}
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find . -path "*/build/outputs/apk/debug/*.apk" -type f | head -n 1 || true)"
+          if [ -z "${APK_PATH}" ] || [ ! -f "${APK_PATH}" ]; then
+            echo "::error::APK generation failed — no debug APK found under build/outputs/apk/debug/."
+            exit 1
+          fi
+          APK_DIR="$(dirname "${APK_PATH}")"
+          OUT_DIR="${RUNNER_TEMP}/campusfit-apk"
+          mkdir -p "${OUT_DIR}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+          fi
+
+          if [ -n "${RELEASE_TAG}" ]; then
+            ARTIFACT_APK="${OUT_DIR}/CampusFit-${RELEASE_TAG}-debug.apk"
+          else
+            ARTIFACT_APK="${OUT_DIR}/CampusFit-debug.apk"
+          fi
+
+          cp "${APK_PATH}" "${ARTIFACT_APK}"
+          echo "Found APK in ${APK_DIR}: ${APK_PATH}"
+          echo "Prepared downloadable APK: ${ARTIFACT_APK}"
+          echo "apk_path=${ARTIFACT_APK}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload CampusFit APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CampusFit-APK
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with downloadable APK
+        if: steps.apk.outputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.apk.outputs.release_tag }}
+          name: CampusFit ${{ steps.apk.outputs.release_tag }}
+          files: ${{ steps.apk.outputs.apk_path }}
+          generate_release_notes: true
+          make_latest: true
